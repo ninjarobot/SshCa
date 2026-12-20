@@ -250,6 +250,16 @@ module private CertificateSigning =
             return! signData.Invoke(dataToSign, cancellationToken)
         }
 
+    /// Returns the outer algorithm label for a serialized certificate, derived from the
+    /// algorithm of the key being certified.
+    let certAlgLabel (certInfo:CertificateInfo) =
+        if certInfo.PublicKeyToSign.Algorithm = RsaPublicKey.SshRsa then
+            RSA_SHA_512_CERT_ALG
+        elif certInfo.PublicKeyToSign.Algorithm = Ed25519PublicKey.SshEd25519 then
+            ED25519_CERT_ALG
+        else
+            invalidOp $"Unsupported public key algorithm {certInfo.PublicKeyToSign.Algorithm}"
+
     /// Appends the signature to the certificate content stream.
     let appendSignature (certContents:Stream) (signature:byte array) =
         use ms = new MemoryStream()
@@ -284,13 +294,7 @@ type CertificateAuthority(signData:Func<Stream, byte array>) =
             nullArg "certInfo"
         let certBytes = certInfo |> this.Sign
         let b64Cert = certBytes |> Convert.ToBase64String
-        let alg =
-            if certInfo.PublicKeyToSign.Algorithm = RsaPublicKey.SshRsa then
-                CertificateSigning.RSA_SHA_512_CERT_ALG
-            elif certInfo.PublicKeyToSign.Algorithm = Ed25519PublicKey.SshEd25519 then
-                CertificateSigning.ED25519_CERT_ALG
-            else
-                invalidOp $"Unsupported public key algorithm {certInfo.PublicKeyToSign.Algorithm}"
+        let alg = CertificateSigning.certAlgLabel certInfo
         if String.IsNullOrWhiteSpace comment then
             String.Format("{0} {1}", alg, b64Cert)
         else
@@ -321,9 +325,10 @@ type CertificateAuthorityAsync(signDataAsync:Func<Stream, System.Threading.Cance
                 nullArg "certInfo"
             let! certBytes = certInfo |> this.SignAsync
             let b64Cert = certBytes |> Convert.ToBase64String
+            let alg = CertificateSigning.certAlgLabel certInfo
             return
                 if String.IsNullOrWhiteSpace comment then
-                    String.Format("{0} {1}", CertificateSigning.RSA_SHA_512_CERT_ALG, b64Cert)
+                    String.Format("{0} {1}", alg, b64Cert)
                 else
-                    String.Format("{0} {1} {2}", CertificateSigning.RSA_SHA_512_CERT_ALG, b64Cert, comment)
+                    String.Format("{0} {1} {2}", alg, b64Cert, comment)
         }
