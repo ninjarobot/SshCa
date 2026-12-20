@@ -270,4 +270,78 @@ let tests =
             Expect.isFalse success "Should fail to parse key with algorithm mismatch"
             Expect.isNull publicKey "Public key should be null on failure"
         }
+        test "Parse SshPublicKey - newline in comment is neutralized (authorized_keys injection)" {
+            // Regression test for CRLF injection: an attacker-supplied key line whose
+            // "comment" contains a newline must not render as multiple lines, or writing
+            // it to authorized_keys would inject attacker-chosen entries.
+            let injectedKeyLine = testRsaSshKey + "\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHdA14018Q3NLsqdvr8l0IjjVloX15JiL7cvdSyWgfKT attacker@evil"
+            let publicKey = PublicKey.ParseSshPublicKey injectedKeyLine
+            Expect.isNotNull publicKey "Public key should not be null"
+            Expect.isNotNull publicKey.Comment "Comment should not be null"
+            Expect.isFalse
+                (publicKey.Comment.Contains "\n")
+                "Comment must not contain a newline (line injection vector)"
+            Expect.isFalse
+                (publicKey.Comment.Contains "\r")
+                "Comment must not contain a carriage return (line injection vector)"
+            let rendered = publicKey.AsSshPublicKey
+            Expect.equal
+                (rendered.Split('\n').Length)
+                1
+                "Rendered public key must occupy exactly one line"
+            // The rendered line must still be a valid key line.
+            let roundTripped = PublicKey.ParseSshPublicKey rendered
+            Expect.equal roundTripped.Algorithm publicKey.Algorithm "Round-tripped algorithm should match"
+        }
+        test "Parse SshPublicKey - carriage return in comment is neutralized" {
+            let injectedKeyLine = testRsaSshKey + "\rssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHdA14018Q3NLsqdvr8l0IjjVloX15JiL7cvdSyWgfKT attacker@evil"
+            let publicKey = PublicKey.ParseSshPublicKey injectedKeyLine
+            Expect.isFalse
+                (publicKey.Comment.Contains "\r")
+                "Comment must not contain a carriage return"
+            Expect.equal
+                (publicKey.AsSshPublicKey.Split('\n').Length)
+                1
+                "Rendered public key must occupy exactly one line"
+        }
+        test "Parse SshPublicKey - control characters in comment are stripped" {
+            // All C0 control characters and DEL should be removed from the comment so
+            // the rendered line cannot break out of its line in a trust file.
+            let controlChars = Array.init 8 (fun i -> char i) |> String // 0x00..0x07 including NUL, LF, CR
+            let injectedKeyLine = testEd25519SshKey + " " + controlChars + "evil"
+            let publicKey = PublicKey.ParseSshPublicKey injectedKeyLine
+            Expect.isFalse
+                (Seq.exists (fun c -> c < '\u0020' || c = '\u007F') publicKey.Comment)
+                "Comment must not contain C0 control characters or DEL"
+            Expect.equal
+                (publicKey.AsSshPublicKey.Split('\n').Length)
+                1
+                "Rendered public key must occupy exactly one line"
+        }
+        test "Comment property setter sanitizes control characters" {
+            // Programmatic assignment of the comment must not reintroduce line-injection
+            // characters.
+            let publicKey = PublicKey.ParseSshPublicKey testEd25519SshKey
+            publicKey.Comment <- "normal\r\nssh-ed25519 AAAAevil attacker@evil"
+            Expect.isFalse
+                (publicKey.Comment.Contains "\n" || publicKey.Comment.Contains "\r")
+                "Comment must have control characters stripped when set"
+            Expect.equal
+                (publicKey.AsSshPublicKey.Split('\n').Length)
+                1
+                "Rendered public key must occupy exactly one line"
+        }
+        test "Cert-authority line rendering is single-line even with hostile comment" {
+            // ToSshCertAuthority prepends 'cert-authority ' and is used for
+            // TrustedUserCAKeys; a newline in the comment would inject a whole new
+            // trusted CA entry.
+            let injectedKeyLine = testRsaSshKey + "\ncert-authority ssh-rsa AAAAevil attacker@evil"
+            let publicKey = PublicKey.ParseSshPublicKey injectedKeyLine
+            let certAuthLine = PublicKey.ToSshCertAuthority publicKey
+            Expect.equal
+                (certAuthLine.Split('\n').Length)
+                1
+                "cert-authority line must occupy exactly one line"
+            Expect.stringStarts certAuthLine "cert-authority ssh-rsa " "cert-authority prefix should be intact"
+        }
     ]

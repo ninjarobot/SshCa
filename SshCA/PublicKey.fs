@@ -25,6 +25,10 @@ open System.Text
 
 [<AbstractClass; AllowNullLiteral>]
 type PublicKey(algorithm:string, comment:string) =
+    // The comment is sanitized on construction and on assignment (see below) so
+    // that rendering always produces a single line.
+    let mutable commentBacking = PublicKey.SanitizeComment comment
+
     /// Represents a public key used in cryptographic algorithms.
     ///
     /// The `PublicKey` type includes properties and methods necessary for creating, managing,
@@ -32,13 +36,36 @@ type PublicKey(algorithm:string, comment:string) =
     /// `Algorithm`, `Exponent`, `Modulus`, and an optional `Comment`.
     member val Algorithm: string = algorithm with get
 
-    /// Represents a public key with associated metadata and functionality.
+    /// Sanitizes a string for use in the trailing comment field of an SSH public
+    /// key line so it can never break out of its line in an 'authorized_keys'
+    /// or 'TrustedUserCAKeys' file.
     ///
-    /// A PublicKey contains properties such as the algorithm, key bytes, and an optional comment.
-    /// It also provides methods to perform operations like converting the PublicKey instance into a format
-    /// compatible with SSH public key representations.
-    member val Comment: string = comment with get
-    
+    /// The OpenSSH authorized_keys format is line oriented: a newline embedded in
+    /// a comment would cause rendered output to span multiple lines, allowing an
+    /// attacker who controls the comment (for example via a parsed untrusted
+    /// public key) to inject additional trusted key or 'cert-authority' lines.
+    /// Stripping C0 control characters (0x00-0x1F) and DEL (0x7F), including CR
+    /// and LF, keeps the rendered output a single line.
+    static member internal SanitizeComment (value: string) =
+        if String.IsNullOrEmpty value then
+            value
+        else
+            let sb = System.Text.StringBuilder(value.Length)
+            for c in value do
+                if c > '\u007F' || (c >= '\u0020' && c <> '\u007F') then
+                    sb.Append(c) |> ignore
+            sb.ToString()
+
+    /// <summary>
+    /// Gets or sets the optional comment associated with the public key. Control
+    /// characters (CR, LF, and other C0/DEL characters) are stripped on
+    /// construction and on assignment, so the rendered key always occupies a
+    /// single line and cannot inject additional 'authorized_keys' lines.
+    /// </summary>
+    member this.Comment
+        with get () = commentBacking
+        and set value = commentBacking <- PublicKey.SanitizeComment value
+
     /// Writes components of the public key to an SshBuffer for serialization.
     abstract member WritePublicKeyComponents: SshBuffer -> unit
     
@@ -72,7 +99,7 @@ type PublicKey(algorithm:string, comment:string) =
                 "{0} {1} {2}",
                 this.Algorithm,
                 Convert.ToBase64String pkBytes,
-                this.Comment
+                this.Comment // sanitized on construction and on set; single line by invariant
             )
 
     override this.ToString() =
