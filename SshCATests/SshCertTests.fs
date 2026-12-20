@@ -1023,4 +1023,105 @@ let certificateAuthorityAsyncTests =
             finally
                 ca.Dispose()
         }
+        testTask "SignAndSerializeAsync labels ed25519 certificates with the ed25519 algorithm, not rsa-sha2-512" {
+            // Regression test: SignAndSerializeAsync previously hardcoded the
+            // rsa-sha2-512-cert-v01@openssh.com outer label for every key type, so
+            // certificates signed for ed25519 keys were mislabeled and rejected by
+            // ssh-keygen and sshd.
+            let ca = RSA.Create()
+            try
+                let caPubKey = ca.ExportRSAPublicKeyPem() |> PublicKey.ParseRsaPublicKeyPem
+                let pubKeyToSign = TestData.testEd25519SshKey |> PublicKey.ParseSshPublicKey
+                let certInfo =
+                    CertificateInfo("testkey", pubKeyToSign, caPubKey,
+                                    TestData.nonce,
+                                    Serial=0UL, Principals=["someUser"],
+                                    ValidAfter=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)),
+                                    ValidBefore=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)).AddHours 2
+                    )
+                let asyncSigner =
+                    fun (stream:Stream) (_:System.Threading.CancellationToken) ->
+                        backgroundTask {
+                            return ca.SignData(stream, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
+                        }
+                let certAuth = CertificateAuthorityAsync(asyncSigner)
+                let! certLine = certAuth.SignAndSerializeAsync(certInfo, "testkey@domain")
+                let alg = (certLine : string).Split(' ').[0]
+                Expect.equal
+                    alg
+                    "ssh-ed25519-cert-v01@openssh.com"
+                    "Async path must label ed25519 certificates with the ed25519 cert algorithm"
+            finally
+                ca.Dispose()
+        }
+        test "SignAndSerialize and SignAndSerializeAsync produce the same algorithm label" {
+            // The sync and async paths must agree on the outer label for both
+            // supported key types.
+            use ca = RSA.Create()
+            try
+                let caPubKey = ca.ExportRSAPublicKeyPem() |> PublicKey.ParseRsaPublicKeyPem
+                let asyncSigner =
+                    fun (stream:Stream) (_:System.Threading.CancellationToken) ->
+                        backgroundTask {
+                            return ca.SignData(stream, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
+                        }
+                for keyLine, expectedLabel in
+                    [ TestData.testRsaSshKey, "rsa-sha2-512-cert-v01@openssh.com"
+                      TestData.testEd25519SshKey, "ssh-ed25519-cert-v01@openssh.com" ] do
+                    let pubKeyToSign = keyLine |> PublicKey.ParseSshPublicKey
+                    let certInfo =
+                        CertificateInfo("testkey", pubKeyToSign, caPubKey,
+                                        TestData.nonce,
+                                        Serial=0UL, Principals=["someUser"],
+                                        ValidAfter=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)),
+                                        ValidBefore=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)).AddHours 2
+                        )
+                    let syncCertAuth = CertificateAuthority(fun ms -> ca.SignData(ms, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1))
+                    let asyncCertAuth = CertificateAuthorityAsync(asyncSigner)
+                    let syncLine = syncCertAuth.SignAndSerialize(certInfo, "testkey@domain")
+                    let asyncLine = asyncCertAuth.SignAndSerializeAsync(certInfo, "testkey@domain").Result
+                    Expect.equal
+                        (syncLine.Split(' ').[0])
+                        expectedLabel
+                        "Sync path algorithm label incorrect"
+                    Expect.equal
+                        (asyncLine.Split(' ').[0])
+                        (syncLine.Split(' ').[0])
+                        "Async path algorithm label must match sync path"
+            finally
+                ca.Dispose()
+        }
+        test "Async-signed ed25519 certificate is accepted by ssh-keygen end to end" {
+            // Before the label fix this failed with a non-zero ssh-keygen exit code.
+            use ca = RSA.Create()
+            try
+                let caPubKey = ca.ExportRSAPublicKeyPem() |> PublicKey.ParseRsaPublicKeyPem
+                let pubKeyToSign = TestData.testEd25519SshKey |> PublicKey.ParseSshPublicKey
+                let certInfo =
+                    CertificateInfo("testkey", pubKeyToSign, caPubKey,
+                                    TestData.nonce,
+                                    Serial=0UL, Principals=["someUser"],
+                                    ValidAfter=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)),
+                                    ValidBefore=DateTimeOffset(DateTime(2025, 6, 13, 8, 0, 0)).AddHours 2
+                    )
+                let asyncSigner =
+                    fun (stream:Stream) (_:System.Threading.CancellationToken) ->
+                        backgroundTask {
+                            return ca.SignData(stream, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
+                        }
+                let certAuth = CertificateAuthorityAsync(asyncSigner)
+                let certLine = certAuth.SignAndSerializeAsync(certInfo, "testkey@domain").Result
+                let tempFile = Path.GetTempFileName()
+                File.WriteAllText(tempFile, certLine)
+                let cmdResult =
+                    cli {
+                        Exec "/usr/bin/ssh-keygen"
+                        Arguments $"-L -f {tempFile}"
+                    } |> Command.execute
+                let output = cmdResult |> Output.throwIfErrored |> Output.toText
+                Expect.stringContains output "Type: ssh-ed25519-cert-v01@openssh.com user certificate" "ssh-keygen should recognize the async-signed ed25519 certificate"
+                Expect.stringContains output "Key ID: \"testkey\"" "ssh-keygen should report the key ID"
+            finally
+                ca.Dispose()
+        }
     ]
